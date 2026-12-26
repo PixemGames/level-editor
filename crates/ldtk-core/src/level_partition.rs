@@ -113,7 +113,7 @@ impl Project {
         self.level_summary(key)
             .ok_or_else(|| invalid("Level not found"))
     }
-    fn partition_grid(&self) -> i64 {
+    pub(super) fn level_point_grid(&self) -> i64 {
         self.json["defaultGridSize"].as_i64().unwrap_or(16).max(1)
     }
 
@@ -128,7 +128,7 @@ impl Project {
         let level = self.free_level(key)?;
         let axis = usize::from(!vertical);
         Bounds::read(level)?.split(axis, at)?;
-        if at % self.partition_grid() != 0 {
+        if at % self.level_point_grid() != 0 {
             return Err(invalid("Choose a grid line inside the level"));
         }
         let mut found = Vec::new();
@@ -260,7 +260,7 @@ impl Project {
                 &[src],
                 pieces[usize::from(!keep_far)],
                 Some(uid),
-                p.partition_grid(),
+                p.level_point_grid(),
                 &p.grid_presence,
                 &mut presence,
             )?;
@@ -268,7 +268,7 @@ impl Project {
                 &[src],
                 pieces[usize::from(keep_far)],
                 None,
-                p.partition_grid(),
+                p.level_point_grid(),
                 &p.grid_presence,
                 &mut presence,
             )?;
@@ -312,7 +312,7 @@ impl Project {
                 &[a, b],
                 area,
                 None,
-                p.partition_grid(),
+                p.level_point_grid(),
                 &p.grid_presence,
                 &mut presence,
             )?;
@@ -350,6 +350,26 @@ fn metadata(source: &Value, omit: &[&str]) -> Value {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     )
+}
+
+// Level fields use the project's grid, independent of the layer grids.
+// Like entity paths, translate them by whole cells during a resize.
+pub(super) fn resize_level_points(
+    level: &mut Value,
+    offset: [i64; 2],
+    size: [i64; 2],
+    grid: i64,
+) -> Result<()> {
+    let delta = offset.map(|d| d / grid * grid);
+    if let Some(fields) = level
+        .get_mut("fieldInstances")
+        .and_then(Value::as_array_mut)
+    {
+        for field in fields {
+            translate_field(field, delta, size, grid, true)?;
+        }
+    }
+    Ok(())
 }
 
 // Level Points stay only in the piece containing them. Entity points must
@@ -438,17 +458,18 @@ fn compose(
         out["externalRelPath"] = Value::Null;
     }
     for field in out["fieldInstances"].as_array_mut().into_iter().flatten() {
-        // Rejoining a split level must recover its spawn even if it landed
-        // in the other piece. An explicit point on the retained side wins.
+        // Recover points that all landed in the other piece. Null array slots
+        // have no position and do not count as points on the retained side.
         let mut owner = template;
-        if field["__type"] == "Point"
-            && field["__value"].is_null()
-            && let Some(other) = sources.get(1)
+        if let Some(other) = sources.get(1)
+            && matches!(field["__type"].as_str(), Some("Point" | "Array<Point>"))
+            && points(field)?.iter().all(Value::is_null)
             && let Some(value) = other["fieldInstances"].as_array().and_then(|fields| {
                 fields
                     .iter()
-                    .find(|f| f["defUid"] == field["defUid"] && !f["__value"].is_null())
+                    .find(|f| f["defUid"] == field["defUid"] && f["__type"] == field["__type"])
             })
+            && points(value)?.iter().any(|p| !p.is_null())
         {
             *field = value.clone();
             owner = other;
@@ -479,19 +500,21 @@ fn compose(
         }
         dst["levelId"] = out["uid"].clone();
         let g = grid(base)?;
-        // A coarse backdrop may exist on only one side. Preserve its pixel
-        // alignment even if the union starts between two backdrop cells.
-        if base["__type"] == "Tiles" || (sources.len() == 1 && base["__type"] == "IntGrid") {
+        // A cut may align to a shifted grid. Reconstruct each axis from the
+        // earliest painted origin, even if the right/bottom piece was retained.
+        if matches!(base["__type"].as_str(), Some("Tiles" | "IntGrid")) {
+            let mut earliest = [i64::MAX; 2];
             for &source in sources {
-                let Some(painted) = array(&source["layerInstances"])?.iter().find(|l| {
-                    l["layerDefUid"] == base["layerDefUid"]
-                        && (l["__type"] == "IntGrid"
-                            || l["gridTiles"]
-                                .as_array()
-                                .is_some_and(|tiles| !tiles.is_empty()))
-                }) else {
+                let painted = array(&source["layerInstances"])?
+                    .iter()
+                    .find(|l| l["layerDefUid"] == base["layerDefUid"])
+                    .ok_or_else(|| invalid("Incompatible layers"))?;
+                let has_grid = painted["__type"] == "IntGrid"
+                    && (sources.len() == 1
+                        || array(&painted["intGridCsv"])?.iter().any(|v| *v != 0));
+                if !has_grid && array(&painted["gridTiles"])?.is_empty() {
                     continue;
-                };
+                }
                 let start = Bounds::read(source)?.start;
                 for (axis, (key, total)) in [
                     ("pxOffsetX", "__pxTotalOffsetX"),
@@ -502,11 +525,14 @@ fn compose(
                 {
                     let old = offset_component(painted, key)?;
                     let shift = start[axis] - area.start[axis];
+                    if old + shift >= earliest[axis] {
+                        continue;
+                    }
+                    earliest[axis] = old + shift;
                     let new = if shift == 0 { old } else { (old + shift) % g };
                     dst[key] = json!(new);
                     dst[total] = json!(offset(painted)?[axis] + new - old);
                 }
-                break;
             }
         }
         let width = layer_cell_extent(size[0], offset_component(&dst, "pxOffsetX")?, g);
@@ -567,6 +593,9 @@ fn compose(
                         if prev.is_none_or(|state| state.contains(i)) {
                             presence.set(index, true);
                         }
+                    } else if cells[index] != 0 && cells[index] != *value {
+                        // Partial edge cells of adjacent levels can cover the same world cell.
+                        return Err(invalid("Painted grids are not aligned"));
                     } else {
                         cells[index] = value.clone();
                     }

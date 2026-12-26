@@ -529,6 +529,23 @@ impl Project {
         Ok(project)
     }
 
+    fn rewrite_resource_paths(
+        &mut self,
+        mut rewrite: impl FnMut(&mut Value) -> Result<()>,
+    ) -> Result<()> {
+        rewrite(&mut self.json)?;
+        for doc in self.external_levels.0.values_mut() {
+            // Only validated numeric tile buffers are absent from the summary.
+            // Keep their storage and the revision identity of untouched levels.
+            let mut updated = doc.clone();
+            rewrite(updated.summary_mut())?;
+            if updated.summary() != doc.summary() {
+                *doc = updated;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn buffer_definitions_unchanged(&self) -> bool {
         self.external_level_cache
             .as_ref()
@@ -619,10 +636,7 @@ impl Project {
         {
             let old_base = previous.parent().expect("absolute project path");
             if old_base != base {
-                rebase_paths(&mut candidate.json, old_base, base)?;
-                for level in candidate.external_levels.values_mut() {
-                    rebase_paths(level, old_base, base)?;
-                }
+                candidate.rewrite_resource_paths(|value| rebase_paths(value, old_base, base))?;
             }
             let mut levels = BTreeMap::new();
             for (idx, key) in candidate.level_keys().into_iter().enumerate() {
@@ -930,6 +944,10 @@ impl Project {
             // publication. Avoid reading and decoding the same clean file twice.
             let checked =
                 verified_snapshot.and_then(|snapshot| snapshot.document_fingerprint(&target));
+            // A full comparison may need tile JSON. Reuse it for serialization
+            // and release it before preparing the next level.
+            let output = OnceCell::new();
+            let expanded = || output.get_or_init(|| document.for_output()).as_ref();
             let cached = source_cache.and_then(|(base, cache)| {
                 let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
                 let source = base.join(rel);
@@ -940,11 +958,22 @@ impl Project {
                 if same_path && !unchanged {
                     return None;
                 }
+                // A changed resource path already rules out a byte-for-byte
+                // copy. Only compare summaries with the same buffer layout,
+                // and only when the original revision came from disk.
+                if !unchanged
+                    && fingerprint.parsed
+                    && let Some(original) = fingerprint.level.upgrade()
+                    && original.deferred() == document.revision.deferred()
+                    && original.summary != *document.summary()
+                {
+                    return None;
+                }
                 if !same_projection || !unchanged {
-                    let level = if same_path && can_reuse_buffers {
+                    let level = if can_reuse_buffers {
                         document.summary()
                     } else {
-                        document.value()
+                        expanded()
                     };
                     if compatibility.as_ref()?.needs_level_projection(level) {
                         return None;
@@ -952,14 +981,14 @@ impl Project {
                 }
                 // A relocated document with a new revision requires a full
                 // comparison before the source bytes can be copied verbatim.
-                let compare = (!unchanged).then(|| document.value());
+                let compare = (!unchanged).then(expanded);
                 fingerprint.verified_file(&source, compare, same_path, checked)
             });
             let mut revision = Some(&document.revision);
             let (bytes, cached) = match cached {
                 Some((bytes, fingerprint)) => (bytes, Some(fingerprint)),
                 None => {
-                    let mut output = document.for_output();
+                    let mut output = output.into_inner().unwrap_or_else(|| document.for_output());
                     if let Some(compatibility) = &compatibility
                         && compatibility.needs_level_projection(&output)
                     {
@@ -2272,14 +2301,6 @@ fn equal_file_contents(original: &mut fs::File, staged: &mut fs::File) -> std::i
         original.consume(count);
         staged.consume(count);
     }
-}
-
-pub(crate) fn atomic_save(outputs: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
-    let mut staged = StagedSave::default();
-    for (target, bytes) in outputs {
-        staged.add(target, &bytes, false)?;
-    }
-    staged.publish()
 }
 
 #[cfg(test)]

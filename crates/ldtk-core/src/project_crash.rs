@@ -30,10 +30,7 @@ impl Project {
         if self.path.is_none() {
             // Unsaved relative resources resolve against the working directory.
             let old_base = absolute(Path::new("."))?;
-            rebase_paths(&mut snapshot.json, &old_base, base)?;
-            for level in snapshot.external_levels.values_mut() {
-                rebase_paths(level, &old_base, base)?;
-            }
+            snapshot.rewrite_resource_paths(|value| rebase_paths(value, &old_base, base))?;
         }
         let compatibility = if snapshot.json["jsonVersion"] == "1.5.4" {
             snapshot.refresh_table_of_contents()?;
@@ -42,7 +39,10 @@ impl Project {
             None
         };
         let minify = snapshot.json["minifyJson"] == true;
-        let mut outputs = Vec::new();
+        // Stage one level at a time. Nothing is visible to recovery discovery
+        // until every document is complete and the directory is published.
+        let pending_backup = recovery::stage_backup(&directory)?;
+        let mut staged = StagedSave::default();
         let mut paths = BTreeSet::from([PathBuf::from(filename)]);
         let mut relocation_directory = None;
         for (index, key) in snapshot.level_keys().into_iter().enumerate() {
@@ -51,9 +51,13 @@ impl Project {
             else {
                 continue;
             };
-            let mut level = snapshot.external_levels.get(&rel).cloned().ok_or_else(|| {
-                Error::Invalid(format!("external level {rel} has not been loaded"))
-            })?;
+            let mut level = snapshot
+                .external_levels
+                .0
+                .get(&rel)
+                .ok_or_else(|| Error::Invalid(format!("external level {rel} has not been loaded")))?
+                .for_output()
+                .into_owned();
             if !level.is_object() {
                 return Err(Error::Invalid(format!(
                     "external level {rel} must be an object"
@@ -92,21 +96,19 @@ impl Project {
                 }
                 compatibility.apply_level(&mut level, &snapshot.grid_presence);
             }
-            outputs.push((target, encode(&level, minify)?));
+            let path = pending_backup.path().join(target);
+            ensure_parent_directory(&path)?;
+            staged.add(path, &encode(&level, minify)?, false)?;
         }
         if let Some(compatibility) = compatibility {
             compatibility.project_output(&mut snapshot.json, &snapshot.grid_presence);
         }
-        outputs.push((PathBuf::from(filename), encode(&snapshot.json, minify)?));
-        let pending_backup = recovery::stage_backup(&directory)?;
-        let outputs: Vec<_> = outputs
-            .into_iter()
-            .map(|(rel, bytes)| (pending_backup.path().join(rel), bytes))
-            .collect();
-        for (path, _) in &outputs {
-            ensure_parent_directory(path)?;
-        }
-        atomic_save(outputs)?;
+        staged.add(
+            pending_backup.path().join(filename),
+            &encode(&snapshot.json, minify)?,
+            false,
+        )?;
+        staged.publish()?;
         let (destination, _lock) = recovery::publish_backup(pending_backup, id, true)?;
         Ok(destination.join(filename))
     }

@@ -424,6 +424,53 @@ fn preview_154_saves_level_smart_colors_for_inline_and_external_levels() {
 }
 
 #[test]
+#[ignore = "manual large IntGrid resize performance comparison"]
+fn benchmark_int_grid_resize() {
+    let mut p = Project::new();
+    p.add_layer("Terrain", "IntGrid", 32).unwrap();
+    const SIZE: i32 = 512 * 32;
+    p.resize_level(K, SIZE, SIZE, 0, 0).unwrap();
+    p.paint_int_grid(K, 0, 511, 511, 1).unwrap();
+    for shift in [0, 32] {
+        let mut samples = vec![];
+        for _ in 0..9 {
+            let start = std::time::Instant::now();
+            p.resize_level(K, SIZE + shift, SIZE, shift, 0).unwrap();
+            p.resize_level(K, SIZE, SIZE, -shift, 0).unwrap();
+            samples.push(start.elapsed());
+            assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][512 * 512 - 1], 1);
+        }
+        samples.sort();
+        eprintln!(
+            "512x512 resize pair, shift {shift}, median {:?}",
+            samples[4]
+        );
+    }
+}
+
+#[test]
+fn int_grid_resize_moves_only_the_overlapping_rows_and_columns() {
+    for (dx, dy) in [(-1, 1), (1, -1), (0, 0), (-4, 0), (0, 3)] {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 32).unwrap();
+        p.resize_level(K, 128, 96, 0, 0).unwrap();
+        let old = json!([1, 2, 0, 3, 4, 0, 5, 6, 7, 8, 9, 0]);
+        p.layer_mut(K, 0).unwrap()["intGridCsv"] = old.clone();
+        p.resize_level(K, 96, 96, dx * 32, dy * 32).unwrap();
+        let grid = &p.layer(K, 0).unwrap()["intGridCsv"];
+        for i in 0..9 {
+            let (x, y) = (i % 3 - dx, i / 3 - dy);
+            let expected = if (0..4).contains(&x) && (0..3).contains(&y) {
+                &old[(y * 4 + x) as usize]
+            } else {
+                &json!(0)
+            };
+            assert_eq!(&grid[i as usize], expected, "shift {dx},{dy} index {i}");
+        }
+    }
+}
+
+#[test]
 fn world_level_resize_reflows_intgrid_without_losing_cells() {
     let mut p = Project::new();
     let w = p.add_world("World").unwrap();
@@ -794,6 +841,146 @@ fn resize_keeps_subgrid_offsets_and_moves_point_fields_in_cell_units() {
         json!([{"cx":2,"cy":1}])
     );
 }
+#[test]
+fn resize_keeps_level_points_with_their_cells_and_updates_editor_values() {
+    let mut p = Project::new();
+    p.json["defaultGridSize"] = json!(32);
+    let start = p
+        .add_field_definition(None, "Start", "Point", false)
+        .unwrap();
+    let waypoints = p
+        .add_field_definition(None, "Route", "Point", true)
+        .unwrap();
+    p.set_field_value(K, None, start, json!({"cx":0,"cy":1}))
+        .unwrap();
+    p.set_field_value(
+        K,
+        None,
+        waypoints,
+        json!([{"cx":1,"cy":2}, {"cx":4,"cy":3}]),
+    )
+    .unwrap();
+    p.set_playtest_position(K, Some([7, 39])).unwrap();
+    p.set_external_levels(true).unwrap();
+    p.resize_level(K, 128, 160, 32, -32).unwrap();
+    let level = p.level(K).unwrap();
+    assert_eq!(Project::playtest_position(level), Some([39, 7]));
+    let fields = &level["fieldInstances"];
+    assert_eq!(fields[0]["__value"], json!({"cx":1,"cy":0}));
+    assert_eq!(fields[0]["realEditorValues"][0]["params"][0], "1,0");
+    assert_eq!(fields[1]["__value"], json!([{"cx":2,"cy":1}]));
+    assert_eq!(fields[1]["realEditorValues"][0]["params"][0], "2,1");
+    p.resize_level(K, 128, 128, 0, -32).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.ldtk");
+    p.save(&path).unwrap();
+    let reopened = Project::load(path).unwrap();
+    let fields = &reopened.level(K).unwrap()["fieldInstances"];
+    assert!(fields[0]["__value"].is_null());
+    assert_eq!(fields[1]["__value"], json!([{"cx":2,"cy":0}]));
+}
+
+#[test]
+fn resize_keeps_flush_entities_and_their_incoming_links_until_cropped() {
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let other = p.add_level(None, "Other", 256, 256).unwrap();
+    let link = p
+        .add_field_definition(None, "Target", "EntityRef", false)
+        .unwrap();
+    let gate = p.add_entity_def("Gate", 16, 16).unwrap();
+    p.update_entity_definition(gate, &json!({"pivotX":0.5,"pivotY":1}))
+        .unwrap();
+    assert!(p.place_entity(K, 0, gate, [32, 248], [32, 256]).unwrap());
+    let id = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"].clone();
+    p.set_field_value(other, None, link, id.clone()).unwrap();
+    p.set_external_levels(true).unwrap();
+    assert_eq!(
+        p.resize_level_counting_removed_entities(K, 272, 256, 0, 0)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        p.level(other).unwrap()["fieldInstances"][0]["__value"]["entityIid"],
+        id
+    );
+    let gate = p.entity_by_iid(id.as_str().unwrap()).unwrap().entity;
+    assert_eq!(gate["px"], json!([32, 256]));
+    assert_eq!(gate["__grid"], json!([2, 15]));
+    assert_eq!(
+        p.resize_level_counting_removed_entities(K, 272, 240, 0, 0)
+            .unwrap(),
+        1
+    );
+    assert!(p.level(other).unwrap()["fieldInstances"][0]["__value"].is_null());
+}
+
+#[test]
+fn resize_checks_the_anchored_side_of_each_edge_after_translation() {
+    for (pivot, x, allow, removed) in [
+        (1.0, 144, false, 0),
+        (0.0, 144, false, 1),
+        (0.5, 144, false, 1),
+        (1.0, 16, false, 1),
+        (0.0, 16, false, 0),
+        (1.0, 16, true, 0),
+    ] {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let def = p.add_entity_def("Gate", 16, 16).unwrap();
+        p.update_entity_definition(
+            def,
+            &json!({"pivotX":pivot,"pivotY":1,"allowOutOfBounds":allow}),
+        )
+        .unwrap();
+        assert!(p.add_entity(K, 0, def, x, 128).unwrap());
+        assert_eq!(
+            p.resize_level_counting_removed_entities(K, 128, 128, -16, 0)
+                .unwrap(),
+            removed,
+            "pivot {pivot}, x {x}, allow {allow}"
+        );
+    }
+}
+
+#[test]
+fn resize_crops_anchors_in_level_pixels_even_with_a_partial_grid_shift() {
+    for vertical in [false, true] {
+        for (delta, pivot, at, expected) in [
+            (-16, 0., 0, 1),
+            (-16, 0., 240, 0),
+            (-16, 1., 16, 1),
+            (16, 0., 224, 1),
+            (16, 1., 224, 0),
+        ] {
+            let mut p = Project::new();
+            p.add_layer("Actors", "Entities", 32).unwrap();
+            let def = p.add_entity_def("Gate", 16, 16).unwrap();
+            p.update_entity_definition(def, &json!({"pivotX":pivot,"pivotY":pivot}))
+                .unwrap();
+            let (x, y, dx, dy) = if vertical {
+                (64, at, 0, delta)
+            } else {
+                (at, 64, delta, 0)
+            };
+            assert!(p.add_entity(K, 0, def, x, y).unwrap());
+            let removed = p
+                .resize_level_counting_removed_entities(K, 240, 240, dx, dy)
+                .unwrap();
+            assert_eq!(
+                removed, expected,
+                "vertical={vertical} delta={delta} pivot={pivot} at={at}"
+            );
+            if removed == 0 {
+                let layer = p.layer(K, 0).unwrap();
+                assert_eq!(layer["entityInstances"][0]["px"], json!([x, y]));
+                assert_eq!(layer["pxOffsetX"], dx);
+                assert_eq!(layer["pxOffsetY"], dy);
+            }
+        }
+    }
+}
+
 #[test]
 fn resize_removes_entities_outside_bounds_and_cleans_incoming_refs() {
     let mut p = sample();

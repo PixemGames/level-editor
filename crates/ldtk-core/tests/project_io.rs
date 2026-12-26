@@ -2180,6 +2180,32 @@ fn preview_154_save_projects_multiline_types_without_changing_editor_fields() {
 }
 
 #[test]
+fn duplicated_intgrid_preserves_erased_and_unpainted_cells_in_legacy_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.ldtk");
+    let mut p = Project::new();
+    p.add_layer("Ground", "IntGrid", 32).unwrap();
+    let key = p.level_keys()[0];
+    p.resize_level(key, 64, 64, 0, 0).unwrap();
+    p.paint_int_grid(key, 0, 1, 1, 1).unwrap();
+    p.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    p.paint_int_grid(key, 0, 0, 0, 0).unwrap();
+    let copy = p.duplicate_level(key, "Copy").unwrap();
+    p.json["flags"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("ExportPreCsvIntGridFormat"));
+    p.save(&path).unwrap();
+    let disk = Project::load(path).unwrap();
+    for level in [key, copy] {
+        assert_eq!(
+            disk.layer(level, 0).unwrap()["intGrid"],
+            json!([{"coordId":3,"v":0}])
+        );
+    }
+}
+
+#[test]
 fn preview_154_save_generates_legacy_intgrid_from_csv_and_omits_it_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let mut p = Project::new();

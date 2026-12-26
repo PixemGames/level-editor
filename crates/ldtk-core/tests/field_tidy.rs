@@ -67,6 +67,52 @@ fn original_entities_fixture_legacy_spaced_value_stays_valid_through_source_look
     assert_eq!(fixed["realEditorValues"][1], raw["realEditorValues"][1]);
     assert_eq!(fixed["realEditorValues"][0], raw["realEditorValues"][0]);
     assert_eq!(fixed["realEditorValues"][2], raw["realEditorValues"][2]);
+
+    p.rename_enum_value_from_editor(5, "Heavy_sword", "long blade")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.ldtk");
+    p.save(&path).unwrap();
+    let renamed = find(&Project::load(&path).unwrap());
+    assert_eq!(renamed["__value"], json!(["Sword", "Long_blade", "Bow"]));
+    let mut expected = fixed["realEditorValues"].clone();
+    expected[1]["params"][0] = json!("Long_blade");
+    assert_eq!(renamed["realEditorValues"], expected);
+}
+
+#[test]
+fn local_enum_usage_and_rename_match_legacy_spellings_only_for_the_selected_enum() {
+    let mut p = Project::new();
+    let key = p.level_keys()[0];
+    let items = p.add_enum_definition("Items", &["Heavy_sword"]).unwrap();
+    let other_enum = p.add_enum_definition("Other", &["Heavy_sword"]).unwrap();
+    let item = p
+        .add_field_definition(None, "Item", "LocalEnum.Items", false)
+        .unwrap();
+    let other = p
+        .add_field_definition(None, "Other", "LocalEnum.Other", false)
+        .unwrap();
+    for field in [item, other] {
+        p.set_field_editor_value(key, None, field, json!("heavy sword"))
+            .unwrap();
+    }
+    assert!(p.is_enum_value_used(items, "Heavy_sword"));
+    p.set_field_default(item, json!("Heavy sword")).unwrap();
+    p.rename_enum_value(items, "Heavy_sword", "Blade").unwrap();
+    let fields = &p.level(key).unwrap()["fieldInstances"];
+    assert_eq!(fields[0]["realEditorValues"][0]["params"][0], "Blade");
+    assert_eq!(fields[0]["__value"], "Blade");
+    assert_eq!(fields[1]["__value"], "heavy sword");
+    assert_eq!(
+        p.json["defs"]["levelFields"][0]["defaultOverride"]["params"][0],
+        "Blade"
+    );
+
+    p.remove_enum_value(other_enum, "Heavy_sword").unwrap();
+    let fields = &p.level(key).unwrap()["fieldInstances"];
+    assert_eq!(fields[0]["__value"], "Blade");
+    assert!(fields[1]["__value"].is_null());
+    assert!(fields[1]["realEditorValues"][0].is_null());
 }
 #[test]
 fn normalized_local_default_and_smart_caches_use_canonical_lookup_but_external_ids_are_verbatim() {

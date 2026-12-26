@@ -1,5 +1,5 @@
 //! Transactional document workflows. Unknown JSON members remain authoritative.
-use crate::grid_presence::{GridPresence, update_presence};
+use crate::grid_presence::{GridPresence, GridPresences, update_presence};
 use crate::{Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -88,6 +88,59 @@ pub(crate) fn layer_cell_extent(pixels: i64, offset: i64, grid: i64) -> i64 {
     let span = pixels.saturating_sub(offset).max(0);
     span / grid + i64::from(span % grid != 0)
 }
+/// Both callers check the destination allocation before moving any cells.
+/// Grid-size changes discard the sparse zero mask, ordinary resizes translate it.
+fn reflow_int_grid(
+    layer: &mut Value,
+    width: i64,
+    count: i64,
+    [dx, dy]: [i64; 2],
+    presences: &mut GridPresences,
+    reset_presence: bool,
+) -> Result<()> {
+    let old_width = layer["__cWid"].as_i64().unwrap_or(0);
+    let iid = layer["iid"].as_str().map(str::to_owned);
+    let old = layer["intGridCsv"]
+        .as_array_mut()
+        .ok_or_else(|| invalid("IntGrid missing"))?;
+    let mut presence = GridPresence::empty();
+    if old_width != width || old.len() != count as usize || dx != 0 || dy != 0 {
+        let prev = iid.as_ref().and_then(|id| presences.get(id));
+        let keep_zeros = !reset_presence && prev != Some(&presence);
+        let mut cells = vec![json!(0); count as usize];
+        let left = dx.saturating_neg().max(0);
+        let dest = dx.max(0);
+        let span = old_width.saturating_sub(left).min(width - dest);
+        if span > 0 {
+            for (row, source) in old.chunks_mut(old_width as usize).enumerate() {
+                let y = row as i64 + dy;
+                if y < 0 || y >= count / width || left >= source.len() as i64 {
+                    continue;
+                }
+                let n = (span as usize).min(source.len() - left as usize);
+                let start = (y * width + dest) as usize;
+                let target = &mut cells[start..start + n];
+                target.swap_with_slice(&mut source[left as usize..left as usize + n]);
+                if keep_zeros {
+                    let offset = row * old_width as usize + left as usize;
+                    for (i, v) in target.iter().enumerate() {
+                        if *v == 0 && prev.is_none_or(|state| state.contains(offset + i)) {
+                            presence.set(start + i, true);
+                        }
+                    }
+                }
+            }
+        }
+        *old = cells;
+    } else if !reset_presence {
+        return Ok(());
+    }
+    if let Some(id) = iid {
+        presences.insert(id, presence);
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -445,7 +498,15 @@ impl Project {
             let mut remaps = BTreeMap::new();
             if let Some(layers) = copy["layerInstances"].as_array_mut() {
                 for layer in layers {
-                    layer["iid"] = iid();
+                    let new_iid = iid();
+                    // Sparse IntGrid exports distinguish erased cells from explicit zeroes.
+                    if let Some(state) =
+                        layer["iid"].as_str().and_then(|id| p.grid_presence.get(id))
+                    {
+                        p.grid_presence
+                            .insert(new_iid.as_str().unwrap().into(), state.clone());
+                    }
+                    layer["iid"] = new_iid;
                     layer["levelId"] = json!(uid);
                     if let Some(entities) = layer["entityInstances"].as_array_mut() {
                         for entity in entities {
@@ -592,22 +653,32 @@ impl Project {
             if width <= 0 || height <= 0 {
                 return Err(invalid("level dimensions must be positive"));
             }
-            let entity_defs = p.json["defs"]["entities"]
+            let point_grid = p.level_point_grid();
+            let entity_bounds: HashMap<_, _> = p.json["defs"]["entities"]
                 .as_array()
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter_map(|d| {
+                    Some((
+                        d["uid"].as_i64()?,
+                        (
+                            d["allowOutOfBounds"] == true,
+                            d["pivotX"].as_f64() == Some(1.0),
+                            d["pivotY"].as_f64() == Some(1.0),
+                        ),
+                    ))
+                })
+                .collect();
             let mut grid_presence = std::mem::take(&mut p.grid_presence);
             let level = p
                 .level_mut(key)
                 .ok_or_else(|| invalid("level not loaded"))?;
+            let delta = [offset_x.into(), offset_y.into()];
+            let size = [width.into(), height.into()];
             if let Some(point) = Project::playtest_position(level) {
-                crate::playtest::translate(
-                    level,
-                    point,
-                    [offset_x.into(), offset_y.into()],
-                    [width.into(), height.into()],
-                )?;
+                crate::playtest::translate(level, point, delta, size)?;
             }
+            level_partition::resize_level_points(level, delta, size, point_grid)?;
             level["pxWid"] = json!(width);
             level["pxHei"] = json!(height);
             let mut removed = 0;
@@ -623,7 +694,6 @@ impl Project {
                     let cell_dy = total_y / g;
                     let remainder_x = total_x % g;
                     let remainder_y = total_y % g;
-                    let ow = layer["__cWid"].as_i64().unwrap_or(0);
                     let nw = layer_cell_extent(i64::from(width), remainder_x, g);
                     let nh = layer_cell_extent(i64::from(height), remainder_y, g);
                     let count = nw
@@ -631,35 +701,14 @@ impl Project {
                         .filter(|n| *n <= MAX_LAYER_CELLS)
                         .ok_or_else(|| invalid("resized grid too large"))?;
                     if layer["__type"] == "IntGrid" {
-                        let old = layer["intGridCsv"]
-                            .as_array()
-                            .ok_or_else(|| invalid("IntGrid missing"))?;
-                        let layer_iid = layer["iid"].as_str();
-                        let old_presence = layer_iid.and_then(|iid| grid_presence.get(iid));
-                        let remapped =
-                            ow != nw || old.len() != count as usize || cell_dx != 0 || cell_dy != 0;
-                        let mut new_presence = GridPresence::empty();
-                        let mut cells = vec![json!(0); count as usize];
-                        if ow > 0 {
-                            for (i, v) in old.iter().enumerate() {
-                                let x = i as i64 % ow + cell_dx;
-                                let y = i as i64 / ow + cell_dy;
-                                if x >= 0 && y >= 0 && x < nw && y < nh {
-                                    let index = (y * nw + x) as usize;
-                                    cells[index] = v.clone();
-                                    if remapped
-                                        && *v == 0
-                                        && old_presence.is_none_or(|state| state.contains(i))
-                                    {
-                                        new_presence.set(index, true);
-                                    }
-                                }
-                            }
-                        }
-                        if remapped && let Some(iid) = layer_iid {
-                            grid_presence.insert(iid.into(), new_presence);
-                        }
-                        layer["intGridCsv"] = json!(cells);
+                        reflow_int_grid(
+                            layer,
+                            nw,
+                            count,
+                            [cell_dx, cell_dy],
+                            &mut grid_presence,
+                            false,
+                        )?;
                     }
                     layer["__cWid"] = json!(nw);
                     layer["__cHei"] = json!(nh);
@@ -687,10 +736,19 @@ impl Project {
                             let x = entity["px"][0].as_i64().unwrap_or(0) + cell_dx * g;
                             let y = entity["px"][1].as_i64().unwrap_or(0) + cell_dy * g;
                             entity["px"] = json!([x, y]);
-                            let allowed = entity_defs
-                                .iter()
-                                .find(|d| d["uid"] == entity["defUid"])
-                                .is_some_and(|d| d["allowOutOfBounds"] == true);
+                            // The fractional shift stays on the layer, but the crop
+                            // rectangle is in level pixels. Right/bottom pivots
+                            // still belong to the preceding pixel.
+                            let (allowed, right, bottom) = entity["defUid"]
+                                .as_i64()
+                                .and_then(|id| entity_bounds.get(&id).copied())
+                                .unwrap_or_default();
+                            let x = x
+                                .saturating_add(remainder_x)
+                                .saturating_sub(i64::from(right));
+                            let y = y
+                                .saturating_add(remainder_y)
+                                .saturating_sub(i64::from(bottom));
                             allowed
                                 || (x >= 0
                                     && y >= 0
@@ -1042,9 +1100,12 @@ impl Project {
             }
             let mut grid_presence = std::mem::take(&mut p.grid_presence);
             for key in p.level_keys() {
-                let level = p
-                    .level_mut(key)
-                    .ok_or_else(|| invalid("level not loaded"))?;
+                let level = if matches!(kind, "layers" | "tilesets") {
+                    p.level_mut(key)
+                } else {
+                    p.level_summary_mut(key)
+                }
+                .ok_or_else(|| invalid("level not loaded"))?;
                 if let Some(layers) = level["layerInstances"].as_array_mut() {
                     if kind == "layers" {
                         layers.retain(|layer| {
@@ -1564,7 +1625,7 @@ impl Project {
             let new = d.clone();
             for key in p.level_keys() {
                 let level = p
-                    .level_mut(key)
+                    .level_summary_mut(key)
                     .ok_or_else(|| invalid("level not loaded"))?;
                 if let Some(ls) = level["layerInstances"].as_array_mut() {
                     for l in ls {
@@ -1740,7 +1801,6 @@ impl Project {
                             .as_i64()
                             .filter(|n| *n > 0)
                             .ok_or_else(|| invalid("invalid old grid size"))?;
-                        let ow = layer["__cWid"].as_i64().unwrap_or(0);
                         let g = i64::from(new_grid);
                         let nw = layer_cell_extent(pw, layer["pxOffsetX"].as_i64().unwrap_or(0), g);
                         let nh = layer_cell_extent(ph, layer["pxOffsetY"].as_i64().unwrap_or(0), g);
@@ -1750,25 +1810,14 @@ impl Project {
                             .ok_or_else(|| invalid("grid allocation too large"))?;
                         match layer["__type"].as_str() {
                             Some("IntGrid") => {
-                                let csv = layer["intGridCsv"]
-                                    .as_array()
-                                    .ok_or_else(|| invalid("IntGrid missing"))?;
-                                let mut out = vec![json!(0); cells as usize];
-                                if ow > 0 {
-                                    for (i, v) in csv.iter().enumerate() {
-                                        let x = i as i64 % ow;
-                                        let y = i as i64 / ow;
-                                        if x < nw && y < nh {
-                                            out[(y * nw + x) as usize] = v.clone();
-                                        }
-                                    }
-                                }
-                                layer["intGridCsv"] = json!(out);
-                                if old != g
-                                    && let Some(iid) = layer["iid"].as_str()
-                                {
-                                    grid_presence.insert(iid.into(), GridPresence::empty());
-                                }
+                                reflow_int_grid(
+                                    layer,
+                                    nw,
+                                    cells,
+                                    [0, 0],
+                                    &mut grid_presence,
+                                    old != g,
+                                )?;
                             }
                             Some("Tiles") => {
                                 if let Some(tiles) = layer["gridTiles"].as_array_mut() {

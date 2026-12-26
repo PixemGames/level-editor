@@ -193,6 +193,28 @@ fn external_identity_reference_save_and_history_roundtrip() {
 }
 
 #[test]
+fn rejoining_recovers_a_point_array_from_the_other_piece() {
+    let mut p = Project::new();
+    p.json["defaultGridSize"] = json!(32);
+    let route = p
+        .add_field_definition(None, "Route", "Point", true)
+        .unwrap();
+    let points = json!([{"cx":6,"cy":4}, null, {"cx":5,"cy":1}]);
+    p.set_field_value(FIRST, None, route, points.clone())
+        .unwrap();
+    let field = &mut p.level_mut(FIRST).unwrap()["fieldInstances"][0];
+    field["realEditorValues"][2]["custom"] = json!("keep");
+    let expected = field.clone();
+    let right = p.split_level(FIRST, true, 128, false, "Right").unwrap();
+    assert_eq!(
+        p.level(right).unwrap()["fieldInstances"][0]["__value"],
+        json!([{"cx":2,"cy":4},null,{"cx":1,"cy":1}])
+    );
+    p.merge_levels(FIRST, right, "Rejoined").unwrap();
+    assert_eq!(p.level(FIRST).unwrap()["fieldInstances"][0], expected);
+}
+
+#[test]
 fn coarse_background_only_constrains_cuts_when_painted() {
     let mut p = Project::new();
     p.add_layer("Backdrop", "Tiles", 64).unwrap();
@@ -214,6 +236,60 @@ fn coarse_background_only_constrains_cuts_when_painted() {
         p.layer(FIRST, 0).unwrap()["gridTiles"][0]["px"],
         json!([64, 64])
     );
+}
+
+#[test]
+fn rejoining_offset_grids_preserves_cells_regardless_of_the_retained_side() {
+    for offset in [-16, 16] {
+        for vertical in [false, true] {
+            for keep_far in [false, true] {
+                let mut p = Project::new();
+                p.add_layer("Terrain", "IntGrid", 32).unwrap();
+                let (dx, dy) = if vertical { (offset, 0) } else { (0, offset) };
+                p.resize_level(FIRST, 256 + dx, 256 + dy, dx, dy).unwrap();
+                p.paint_int_grid(FIRST, 0, 0, 0, 1).unwrap();
+                p.paint_int_grid(FIRST, 0, 7, 7, 1).unwrap();
+                let before = p.layer(FIRST, 0).unwrap().clone();
+                let other = p
+                    .split_level(FIRST, vertical, 112, keep_far, "Part")
+                    .unwrap();
+                p.merge_levels(FIRST, other, "Joined").unwrap();
+                let joined = p.layer(FIRST, 0).unwrap();
+                for key in ["pxOffsetX", "pxOffsetY", "__cWid", "__cHei", "intGridCsv"] {
+                    assert_eq!(
+                        joined[key], before[key],
+                        "{key} {offset} {vertical} {keep_far}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_edge_cells_cannot_overwrite_another_levels_terrain() {
+    for keep_east in [false, true] {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 32).unwrap();
+        p.resize_level(FIRST, 48, 32, 0, 0).unwrap();
+        let east = p.add_level(None, "East", 64, 32).unwrap();
+        p.resize_level(east, 48, 32, -16, 0).unwrap();
+        p.move_level(east, 48, 0, 0).unwrap();
+        // The adjacent levels both paint the world cell spanning x=32..64.
+        p.layer_mut(FIRST, 0).unwrap()["intGridCsv"] = json!([1, 1]);
+        p.layer_mut(east, 0).unwrap()["intGridCsv"] = json!([2, 2]);
+        let (a, b) = if keep_east {
+            (east, FIRST)
+        } else {
+            (FIRST, east)
+        };
+        let before = p.json.clone();
+        assert!(p.merge_levels(a, b, "Joined").is_err());
+        assert_eq!(p.json, before);
+        p.layer_mut(east, 0).unwrap()["intGridCsv"] = json!([1, 2]);
+        let joined = p.merge_levels(a, b, "Joined").unwrap();
+        assert_eq!(p.layer(joined, 0).unwrap()["intGridCsv"], json!([1, 1, 2]));
+    }
 }
 
 #[test]

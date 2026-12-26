@@ -61,6 +61,80 @@ fn style_updates_definitions_enum_references_and_instances_without_changing_fiel
 }
 
 #[test]
+fn style_collision_preserves_distinct_enum_values_and_their_references() {
+    let mut p = Project::new();
+    p.apply_identifier_style("Free").unwrap();
+    p.add_enum_definition("Loot", &["Gem", "GEM"]).unwrap();
+    let field = p
+        .add_field_definition(None, "Reward", "LocalEnum.Loot", true)
+        .unwrap();
+    let key = p.level_keys()[0];
+    p.set_field_value(key, None, field, json!(["Gem", "GEM"]))
+        .unwrap();
+    let before = p.json.clone();
+    assert!(p.apply_identifier_style("Uppercase").is_err());
+    assert_eq!(p.json, before);
+}
+
+#[test]
+fn style_changes_reserve_imported_enum_names_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("loot.json");
+    std::fs::write(&file, r#"{"LOOT":["Gold"]}"#).unwrap();
+    let mut p = Project::new();
+    p.path = Some(dir.path().join("game.ldtk"));
+    p.apply_identifier_style("Free").unwrap();
+    p.add_enum_definition("Loot", &["Gem"]).unwrap();
+    p.sync_external_enums(&file).unwrap();
+    let before = p.json.clone();
+
+    let result = p.apply_identifier_style("Uppercase");
+    p.sync_external_enums(&file).unwrap();
+    assert!(result.is_err());
+    assert_eq!(p.json, before);
+
+    p.apply_identifier_style("Lowercase").unwrap();
+    assert_eq!(p.json["defs"]["enums"][0]["identifier"], "loot");
+    assert_eq!(
+        p.json["defs"]["externalEnums"],
+        before["defs"]["externalEnums"]
+    );
+}
+
+#[test]
+fn style_collision_checks_names_in_their_own_scope_and_leaves_automatic_levels_free() {
+    let mut p = Project::new();
+    p.apply_identifier_style("Free").unwrap();
+    p.add_entity_def("Gem", 16, 16).unwrap();
+    p.add_layer("GEM", "Entities", 16).unwrap();
+    p.add_enum_definition("Loot", &["Gem"]).unwrap();
+    p.add_enum_definition("Bonus", &["GEM"]).unwrap();
+    p.json["levelNamePattern"] = json!("Gem");
+    p.add_level(None, "GEM", 256, 256).unwrap();
+    p.apply_identifier_style("Uppercase").unwrap();
+    assert_eq!(p.json["levels"][0]["identifier"], "GEM2");
+    p.apply_identifier_style("Free").unwrap();
+    p.add_entity_def("gem", 16, 16).unwrap();
+    let before = p.json.clone();
+    assert!(p.apply_identifier_style("Lowercase").is_err());
+    assert_eq!(p.json, before);
+}
+
+#[test]
+fn style_collision_between_manual_levels_in_different_worlds_is_atomic() {
+    let mut p = Project::new();
+    p.apply_identifier_style("Free").unwrap();
+    let other = p.add_world("Overworld").unwrap();
+    p.add_level(Some(0), "Room", 256, 256).unwrap();
+    p.add_level(Some(other), "ROOM", 256, 256).unwrap();
+    p.set_external_levels(true).unwrap();
+    let before = p.clone();
+    assert!(p.apply_identifier_style("Lowercase").is_err());
+    assert_eq!(p.json, before.json);
+    assert_eq!(p.external_levels, before.external_levels);
+}
+
+#[test]
 fn automatic_names_expand_world_grid_depth_and_indices_and_avoid_manual_names() {
     let mut p = Project::new();
     let first = p.level_keys()[0];

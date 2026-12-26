@@ -515,6 +515,153 @@ mod tests {
         &p.external_levels.0[rel(p, key)]
     }
 
+    fn assert_cold(p: &Project) {
+        for key in p.level_keys() {
+            let doc = document(p, key);
+            assert!(doc.revision.deferred(), "unpacked {key:?}");
+            assert!(doc.decoded.get().is_none(), "cached {key:?}");
+        }
+    }
+
+    #[test]
+    fn save_as_rebases_paths_without_unpacking_external_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        p.level_summary_mut(LAST).unwrap()["bgRelPath"] = json!("art/cave.png");
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let before = p.clone();
+        let original = dir.path().join(rel(&p, LAST));
+        let bytes = fs::read(&original).unwrap();
+        let target = dir.path().join("copy");
+        fs::create_dir(&target).unwrap();
+        let copy = target.join("new.ldtk");
+        p.save(&copy).unwrap();
+        assert_cold(&p);
+        assert!(p.level_revision(FIRST) == before.level_revision(FIRST));
+        assert!(document(&p, LAST).shares_buffers(document(&before, LAST)));
+        assert_eq!(fs::read(original).unwrap(), bytes);
+        assert_eq!(
+            fs::read(target.join(rel(&p, FIRST))).unwrap(),
+            fs::read(dir.path().join(rel(&before, FIRST))).unwrap()
+        );
+        let reopened = Project::load(&copy).unwrap();
+        assert_eq!(
+            reopened.level_summary(LAST).unwrap()["bgRelPath"],
+            "../art/cave.png"
+        );
+        assert_eq!(reopened.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+        assert_eq!(reopened.iter_entities().count(), 3);
+    }
+
+    #[test]
+    fn rename_and_recovery_keep_untouched_tile_buffers_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        p.level_summary_mut(LAST).unwrap()["bgRelPath"] = json!("world/art.png");
+        p.rename_project("renamed").unwrap();
+        assert_cold(&p);
+        assert_eq!(
+            p.level_summary(LAST).unwrap()["bgRelPath"],
+            "renamed/art.png"
+        );
+        let recovery = p.write_crash_recovery(dir.path()).unwrap();
+        let backup = Project::load_backup(&recovery, p.path.as_ref().unwrap()).unwrap();
+        assert_cold(&backup);
+        let bg = backup.level_summary(LAST).unwrap()["bgRelPath"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            backup.make_absolute_file_path(bg).unwrap(),
+            dir.path().join("renamed/art.png")
+        );
+        assert_eq!(backup.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+        assert_eq!(backup.iter_entities().count(), 3);
+    }
+
+    #[test]
+    fn failed_crash_recovery_discards_staged_levels_and_keeps_the_previous_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let recovery = p.write_crash_recovery(dir.path()).unwrap();
+        let backups = recovery.parent().unwrap().parent().unwrap();
+        let entries = || fs::read_dir(backups).unwrap().count();
+        let count = entries();
+        let missing = rel(&p, LAST).to_owned();
+        p.external_levels.remove(&missing);
+        assert!(p.write_crash_recovery(dir.path()).is_err());
+        assert_eq!(entries(), count);
+        let backup = Project::load_backup(&recovery, &path).unwrap();
+        assert_eq!(backup.iter_entities().count(), 3);
+    }
+
+    #[test]
+    fn save_as_projects_changed_rule_alpha_on_deferred_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        let atlas = p.add_tileset(Path::new("tiles.png"), 16, 64, 64).unwrap();
+        let rule = atlas + 2;
+        let def = &mut p.json["defs"]["layers"][0];
+        def["tilesetDefUid"] = json!(atlas);
+        def["autoRuleGroups"] =
+            json!([{"uid":atlas+1,"active":true,"rules":[{"uid":rule,"alpha":1}]}]);
+        p.layer_mut(FIRST, 0).unwrap()["autoLayerTiles"] =
+            json!([{"px":[0,0],"src":[0,16],"t":4,"f":0,"d":[rule,0],"a":1}]);
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        assert_cold(&p);
+        p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0]["alpha"] = json!(0.5);
+        let target = dir.path().join("copy");
+        fs::create_dir(&target).unwrap();
+        let copy = target.join("new.ldtk");
+        p.save(&copy).unwrap();
+        let alpha = |path: &Path| {
+            Project::load(path).unwrap().layer(FIRST, 0).unwrap()["autoLayerTiles"][0]["a"].clone()
+        };
+        assert_eq!(alpha(&path), 1);
+        assert_eq!(alpha(&copy), 0.5);
+    }
+
+    #[test]
+    fn entity_schema_edits_keep_external_tile_buffers_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let before = p.clone();
+        let uid = p.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+        p.update_entity_definition(uid, &json!({"width":32,"tags":["角色"]}))
+            .unwrap();
+        assert_cold(&p);
+        let field = p
+            .add_field_definition(Some(uid), "Speed", "Int", false)
+            .unwrap();
+        assert_cold(&p);
+        p.convert_field_type(field, "Float", false, false).unwrap();
+        assert_cold(&p);
+        p.remove_field_definition(field).unwrap();
+        assert_cold(&p);
+        for key in p.level_keys() {
+            assert!(document(&p, key).shares_buffers(document(&before, key)));
+            let e = &p.level_summary(key).unwrap()["layerInstances"][0]["entityInstances"][0];
+            assert_eq!(e["width"], 32);
+            assert_eq!(e["__tags"], json!(["角色"]));
+            assert_eq!(e["fieldInstances"], json!([]));
+        }
+        p.save(&path).unwrap();
+        let mut reopened = Project::load(&path).unwrap();
+        assert_eq!(reopened.iter_entities().count(), 3);
+        reopened.remove_definition("entities", uid).unwrap();
+        assert_cold(&reopened);
+        assert_eq!(reopened.iter_entities().count(), 0);
+        assert_eq!(reopened.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+    }
+
     #[test]
     fn opening_and_querying_entities_leave_tile_buffers_cold() {
         let dir = tempfile::tempdir().unwrap();

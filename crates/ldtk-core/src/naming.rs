@@ -82,6 +82,25 @@ fn rename_definition(def: &mut Value, style: &str) {
         def["identifier"] = json!(cleanup(name, style));
     }
 }
+
+fn check_style_collisions<'a>(
+    names: impl Iterator<Item = &'a str>,
+    style: &str,
+    scope: &str,
+) -> Result<()> {
+    let mut seen = HashMap::new();
+    for name in names {
+        if let Some(previous) = seen.insert(cleanup(name, style), name)
+            && previous != name
+        {
+            return Err(invalid(&format!(
+                "Identifier style would merge {previous} and {name} in {scope}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct EnumNames {
     uid: i64,
     before: String,
@@ -130,6 +149,53 @@ impl Project {
         if self.json["identifierStyle"] == style {
             return Ok(());
         }
+        // Preflight each namespace before updating any definitions or references.
+        // Automatic level names already have their own suffix allocator.
+        let defs = &self.json["defs"];
+        for (scope, entries) in [
+            ("enums", &defs["enums"]),
+            ("layers", &defs["layers"]),
+            ("entities", &defs["entities"]),
+            ("tilesets", &defs["tilesets"]),
+            ("worlds", &self.json["worlds"]),
+        ] {
+            let names = entries
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["identifier"].as_str());
+            check_style_collisions(names, style, scope)?;
+        }
+        // Imported enums share the local namespace but keep their stored spelling.
+        let imported: BTreeSet<_> = defs["externalEnums"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|def| def["identifier"].as_str())
+            .collect();
+        for def in defs["enums"].as_array().into_iter().flatten() {
+            if let Some(name) = def["identifier"].as_str()
+                && let Some(external) = imported.get(cleanup(name, style).as_str())
+                && name != *external
+            {
+                return Err(invalid(&format!(
+                    "Identifier style would merge {name} and external enum {external}"
+                )));
+            }
+            let ids = def["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_str());
+            check_style_collisions(ids, style, def["identifier"].as_str().unwrap_or("enum"))?;
+        }
+        let manual = self
+            .iter_level_keys()
+            .filter_map(|key| self.level_summary(key))
+            .filter(|level| level["useAutoIdentifier"] != true)
+            .filter_map(|level| level["identifier"].as_str());
+        check_style_collisions(manual, style, "levels")?;
+
         self.edit_document(|p| {
             let enums = p.json["defs"]["enums"]
                 .as_array()

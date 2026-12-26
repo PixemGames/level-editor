@@ -156,6 +156,73 @@ fn numeric_defaults_ranges_arrays_and_reset() {
     );
 }
 #[test]
+fn converting_to_an_array_rejects_malformed_scalar_wrappers_atomically() {
+    for (kind, valid, invalid) in [
+        ("Int", json!(3), json!(3.5)),
+        ("Bool", json!(true), json!(1)),
+    ] {
+        let mut p = Project::new();
+        let uid = p.add_field_definition(None, "Field", kind, false).unwrap();
+        p.set_field_value(K, None, uid, valid).unwrap();
+        let field = &mut p.level_mut(K).unwrap()["fieldInstances"][0];
+        field["realEditorValues"][0]["params"][0] = invalid;
+        let before = p.json.clone();
+        assert!(
+            p.convert_field_type(uid, kind, true, false).is_err(),
+            "{kind}"
+        );
+        assert_eq!(p.json, before);
+    }
+}
+
+#[test]
+fn point_and_tile_fields_keep_editor_values_when_converted_to_arrays() {
+    let mut p = Project::new();
+    let ts = p
+        .add_tileset(std::path::Path::new("atlas.png"), 16, 32, 32)
+        .unwrap();
+    for (index, (kind, value)) in [
+        ("Point", json!({"cx":2,"cy":3})),
+        ("Tile", json!({"tilesetUid":ts,"x":16,"y":0,"w":16,"h":16})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uid = p.add_field_definition(None, kind, kind, false).unwrap();
+        if kind == "Tile" {
+            p.update_field_definition(uid, &json!({"tilesetUid":ts}))
+                .unwrap();
+            p.set_field_default(uid, json!({"tilesetUid":ts,"x":0,"y":16,"w":16,"h":16}))
+                .unwrap();
+        }
+        p.set_field_value(K, None, uid, value.clone()).unwrap();
+        let default = p.json["defs"]["levelFields"][index]["defaultOverride"].clone();
+        let wrappers = &mut p.level_mut(K).unwrap()["fieldInstances"][index]["realEditorValues"];
+        wrappers[0]["extension"] = json!("keep");
+        let original = wrappers.clone();
+
+        p.convert_field_type(uid, kind, true, false).unwrap();
+        let field = &p.level(K).unwrap()["fieldInstances"][index];
+        assert_eq!(field["__type"], format!("Array<{kind}>"));
+        assert_eq!(field["__value"], json!([value]));
+        assert_eq!(field["realEditorValues"], original);
+        assert_eq!(
+            p.json["defs"]["levelFields"][index]["defaultOverride"],
+            default
+        );
+        assert!(p.convert_field_type(uid, kind, false, false).is_err());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fields.ldtk");
+    p.save(&path).unwrap();
+    let saved = Project::load(&path).unwrap();
+    assert_eq!(
+        saved.level(K).unwrap()["fieldInstances"],
+        p.level(K).unwrap()["fieldInstances"]
+    );
+}
+
+#[test]
 fn tile_and_enum_defaults_preserve_original_formats() {
     let mut p = Project::new();
     let ts = p
@@ -255,6 +322,83 @@ fn symmetrical_entity_refs_update_both_ends_and_clear_previous_target() {
         p.layer(K, 0).unwrap()["entityInstances"][2]["fieldInstances"][0]["__value"]["entityIid"],
         ids[0]
     );
+}
+#[test]
+fn symmetric_links_refresh_external_targets_and_displaced_owners() {
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 32).unwrap();
+    let actor = p.add_entity_def("Actor", 32, 32).unwrap();
+    let link = p
+        .add_field_definition(Some(actor), "Link", "EntityRef", false)
+        .unwrap();
+    let group = p
+        .add_field_definition(Some(actor), "Group", "EntityRef", true)
+        .unwrap();
+    for uid in [link, group] {
+        p.update_field_definition(uid, &json!({"symmetricalRef":true}))
+            .unwrap();
+    }
+    let b = p.add_level(None, "B", 256, 256).unwrap();
+    let c = p.add_level(None, "C", 256, 256).unwrap();
+    let [first, second, third] = [K, b, c].map(|key| {
+        p.add_entity(key, 0, actor, 32, 32).unwrap();
+        p.layer(key, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.ldtk");
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let mut p = Project::load(&path).unwrap();
+    let value = |p: &Project, key, index: usize| {
+        p.layer(key, 0).unwrap()["entityInstances"][0]["fieldInstances"][index]["__value"].clone()
+    };
+    p.set_field_editor_value(K, Some(&first), link, json!(second))
+        .unwrap();
+    assert_eq!(value(&p, b, 0)["entityIid"], first);
+    assert_eq!(value(&p, b, 0)["levelIid"], p.level(K).unwrap()["iid"]);
+    let mut history = ldtk_core::History::default();
+    history.begin(&p, c);
+    let batch = json!({"Link":second});
+    assert!(
+        p.set_field_values(c, Some(&third), batch.as_object().unwrap())
+            .unwrap()
+    );
+    assert!(history.commit(&p));
+    assert!(value(&p, K, 0).is_null());
+    assert_eq!(value(&p, b, 0)["entityIid"], third);
+    assert!(history.undo_level(&mut p, c));
+    assert_eq!(value(&p, K, 0)["entityIid"], second);
+    assert_eq!(value(&p, b, 0)["entityIid"], first);
+    assert!(history.redo_level(&mut p, c));
+    p.edit_field_array(
+        K,
+        Some(&first),
+        group,
+        ldtk_core::FieldArrayEdit::InsertValue {
+            index: 0,
+            value: json!(second),
+        },
+    )
+    .unwrap();
+    assert_eq!(value(&p, b, 1)[0]["entityIid"], first);
+    p.save(&path).unwrap();
+    let mut p = Project::load(path).unwrap();
+    assert!(value(&p, K, 0).is_null());
+    assert_eq!(value(&p, b, 0)["entityIid"], third);
+    assert_eq!(value(&p, b, 1)[0]["entityIid"], first);
+    p.reset_field_value(c, Some(&third), link).unwrap();
+    assert!(value(&p, b, 0).is_null());
+    p.edit_field_array(
+        K,
+        Some(&first),
+        group,
+        ldtk_core::FieldArrayEdit::Remove { index: 0 },
+    )
+    .unwrap();
+    assert_eq!(value(&p, b, 1), json!([]));
 }
 #[test]
 fn enum_rename_updates_internal_type_and_instances() {

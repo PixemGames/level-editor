@@ -583,12 +583,9 @@ impl Project {
                 "selected file is not in a recognized backup directory".into(),
             ));
         }
-        let base = project.path.as_ref().unwrap().parent().unwrap();
+        let base = project.path.as_ref().unwrap().parent().unwrap().to_owned();
         let old = original.parent().unwrap();
-        rebase_paths(&mut project.json, old, base)?;
-        for level in project.external_levels.values_mut() {
-            rebase_paths(level, old, base)?;
-        }
+        project.rewrite_resource_paths(|value| rebase_paths(value, old, &base))?;
         Ok(project)
     }
     pub fn restore_backup(backup: impl AsRef<Path>, original: impl AsRef<Path>) -> Result<Self> {
@@ -752,10 +749,9 @@ impl Project {
         };
         verify_source()?;
         let mut candidate = self.clone();
-        rewrite_moved_resources(&mut candidate.json, &old_dir, &new_dir, base)?;
-        for level in candidate.external_levels.values_mut() {
-            rewrite_moved_resources(level, &old_dir, &new_dir, base)?;
-        }
+        candidate.rewrite_resource_paths(|value| {
+            rewrite_moved_resources(value, &old_dir, &new_dir, base)
+        })?;
         let mut document_snapshot = FilesystemSnapshot::default();
         let publish = (|| -> Result<SaveReport> {
             if old_dir.exists() {
