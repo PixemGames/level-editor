@@ -2,6 +2,7 @@ use super::*;
 
 const HELP_DARKER: Color32 = Color32::from_rgb(39, 63, 47);
 const PIXEM_TEAL: Color32 = Color32::from_rgb(30, 104, 98);
+const CREATOR_SIZE: Vec2 = egui::vec2(896., 120.);
 
 #[derive(Clone, Copy)]
 enum HomeAbout {
@@ -49,6 +50,35 @@ fn paint_pixem_logo(ui: &egui::Ui, bounds: Rect) {
         ui,
         egui::Align2::RIGHT_BOTTOM.align_size_within_rect(wordmark * scale, logo),
     );
+}
+
+fn paint_creator_logo(ui: &egui::Ui, bounds: Rect) {
+    // Reuse the header SVG, stacking its two words beside the mark in the footer.
+    let scale = bounds.height() / 40.;
+    let size = CREATOR_SIZE * (38. * scale / CREATOR_SIZE.y);
+    let Ok(egui::load::TexturePoll::Ready { texture }) =
+        egui::Image::new(egui::include_image!("../../assets/img/level-creator.svg"))
+            .fit_to_exact_size(size)
+            .load_for_size(ui.ctx(), size)
+    else {
+        return;
+    };
+    let mut mesh = egui::Mesh::with_texture(texture.id);
+    let mut part = |x: f32, width: f32, offset: Vec2, factor: f32| {
+        let uv = Rect::from_min_size(
+            egui::pos2(x / CREATOR_SIZE.x, 0.),
+            egui::vec2(width / CREATOR_SIZE.x, 1.),
+        );
+        let rect = egui::Align2::LEFT_CENTER.anchor_size(
+            bounds.left_center() + offset * scale,
+            egui::vec2(width, CREATOR_SIZE.y) * (factor * scale),
+        );
+        mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    };
+    part(0., 120., Vec2::ZERO, 38. / 120.);
+    part(142., 289., egui::vec2(42., -10.), 69. / 429.);
+    part(467., 429., egui::vec2(42., 10.), 69. / 429.);
+    ui.painter().add(mesh);
 }
 
 fn button(
@@ -280,45 +310,46 @@ impl EditorApp {
         ) {
             paint_contained(parent.painter(), &texture, main, egui::Align2::CENTER_TOP);
         }
-        let painter = parent.painter();
-        let title_color = Color32::from_rgb(255, 180, 107);
-        let header_text = |scale: f32| {
-            let heading = |label: &str, size: f32, spacing: f32, color| {
-                painter.layout_job(egui::text::LayoutJob::single_section(
-                    label.to_owned(),
+        let version_text = |scale: f32| {
+            parent
+                .painter()
+                .layout_job(egui::text::LayoutJob::single_section(
+                    env!("CARGO_PKG_VERSION").to_owned(),
                     egui::TextFormat {
-                        font_id: FontId::new(
-                            size * scale,
-                            egui::FontFamily::Name("heading".into()),
-                        ),
-                        color,
-                        extra_letter_spacing: spacing * scale,
+                        font_id: FontId::new(84. * scale, egui::FontFamily::Name("heading".into())),
+                        color: theme::LIGHT,
+                        extra_letter_spacing: -3.36 * scale,
                         ..Default::default()
                     },
                 ))
-            };
-            (
-                heading("Level Creator", 120., -3.6, title_color),
-                heading(env!("CARGO_PKG_VERSION"), 140., -8.4, theme::LIGHT),
-            )
         };
-        let (mut title, mut version) = header_text(1.);
+        let mut version = version_text(1.);
         let text_top = crate::app::update_dialog::banner_rect(ctx)
             .filter(|banner| banner.intersects(header))
             .map_or(header.top(), |banner| banner.bottom() + 4.);
-        let scale = ((width - 40.) / (title.size().x + version.size().x))
-            .min((header.bottom() - text_top - 8.).max(1.) / version.size().y);
+        let left = header.left() + 8.;
+        let right = header.right() - 16.;
+        let scale = ((right - left) / (CREATOR_SIZE.x + 64. + version.size().x))
+            .min((header.bottom() - text_top - 8.).max(1.) / CREATOR_SIZE.y)
+            .min(1.);
         if scale < 1. {
-            (title, version) = header_text(scale);
+            version = version_text(scale);
         }
-        let version_y = (header.center().y - version.size().y * 0.5).max(text_top) + 4.;
-        // Align visible glyphs, since the two font sizes have different descender space.
-        let title_y = version_y + version.mesh_bounds.bottom() - title.mesh_bounds.bottom();
-        painter.galley(egui::pos2(header.left() + 8., title_y), title, title_color);
-        painter.galley(
-            egui::pos2(header.right() - 16. - version.size().x, version_y),
+        let title_size = CREATOR_SIZE * scale;
+        let title_y = (header.center().y - title_size.y * 0.5).max(text_top) + 4.;
+        let title = Rect::from_min_size(egui::pos2(left, title_y), title_size);
+        // The lettering ends 14 units above the bottom of the SVG.
+        let version_y = title.bottom() - 14. * scale - version.mesh_bounds.bottom();
+        parent.painter().galley(
+            egui::pos2(right - version.size().x, version_y),
             version,
             theme::LIGHT,
+        );
+        parent.place(
+            title,
+            egui::Image::new(egui::include_image!("../../assets/img/level-creator.svg"))
+                .fit_to_exact_size(title.size())
+                .alt_text("Level Creator"),
         );
         let mut action = None;
         let history = |key: &str| {
@@ -402,21 +433,32 @@ impl EditorApp {
             );
         }
         self.home_about(&mut child(parent, about, "home-about"));
-        let scale = (footer.height() / 40.).clamp(0., 1.);
-        let footer_item = |left, width, height| {
-            Rect::from_min_size(
-                egui::pos2(
-                    footer.left() + left * scale,
-                    footer.center().y - height * scale * 0.5,
-                ),
-                egui::vec2(width * scale, height * scale),
+        let greeting = parent.painter().text(
+            egui::pos2(footer.right(), footer.center().y + 9.),
+            egui::Align2::RIGHT_CENTER,
+            locale::tr(
+                parent,
+                "If you read this, you're awesome! Have a nice day <3",
+            ),
+            FontId::proportional(12.),
+            theme::LIGHT,
+        );
+        let logo_size = egui::vec2(111., 40.);
+        let step = logo_size.x + 18.;
+        let available = greeting.left() - footer.left() - 16.;
+        let scale = (available / (3. * step + logo_size.x))
+            .min(footer.height() / logo_size.y)
+            .clamp(0., 1.);
+        let slot = |index: f32| {
+            egui::Align2::LEFT_CENTER.anchor_size(
+                footer.left_center() + egui::vec2(index * step * scale, 0.),
+                logo_size * scale,
             )
         };
-        let studio = footer_item(0., 111., 40.);
-        let deepnight = footer_item(129., 111., 40.);
-        let ldtk_icon = footer_item(258., 38., 38.);
-        let ldtk_wordmark = footer_item(300., 69., 40.);
-        paint_pixem_logo(parent, studio);
+        paint_pixem_logo(parent, slot(0.));
+        paint_creator_logo(parent, slot(1.));
+        let deepnight = slot(2.);
+        let ldtk = slot(3.);
         #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
         for (id, bytes, rect) in [
             (
@@ -427,12 +469,12 @@ impl EditorApp {
             (
                 "home-ldtk-icon",
                 include_bytes!("../../assets/appIcon.png").as_slice(),
-                ldtk_icon,
+                egui::Align2::LEFT_CENTER.anchor_size(ldtk.left_center(), Vec2::splat(38. * scale)),
             ),
             (
                 "home-logo",
                 include_bytes!("../../assets/img/LDtk-shine-1024.png").as_slice(),
-                ldtk_wordmark,
+                ldtk.with_min_x(ldtk.left() + 42. * scale),
             ),
         ] {
             if let Some(texture) = self.assets.builtin(ctx, id, bytes) {
@@ -451,12 +493,7 @@ impl EditorApp {
                 "https://deepnight.net",
                 "Deepnight Games",
             ),
-            (
-                ldtk_icon.union(ldtk_wordmark),
-                "ldtk-link",
-                "https://ldtk.io",
-                "LDtk",
-            ),
+            (ldtk, "ldtk-link", "https://ldtk.io", "LDtk"),
         ] {
             if MAC_APP_STORE {
                 parent.painter().text(
@@ -475,16 +512,6 @@ impl EditorApp {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
             }
         }
-        parent.painter().text(
-            egui::pos2(footer.right(), footer.center().y + 9.),
-            egui::Align2::RIGHT_CENTER,
-            locale::tr(
-                parent,
-                "If you read this, you're awesome! Have a nice day <3",
-            ),
-            FontId::proportional(12.),
-            theme::LIGHT,
-        );
         self.home_about_dialog(ctx);
         self.home_backup_delete_dialog(ctx);
         self.recent_directory_color_dialog(ctx);
@@ -1258,19 +1285,25 @@ mod tests {
         )
     }
 
-    fn logo_rect(ctx: &egui::Context, output: &egui::FullOutput, name: &str) -> Rect {
+    fn logo_rects(ctx: &egui::Context, output: &egui::FullOutput, name: &str) -> Vec<Rect> {
         let textures = ctx.tex_manager();
         let textures = textures.read();
         output
             .shapes
             .iter()
-            .find_map(|shape| {
+            .filter_map(|shape| {
                 let texture = textures.meta(shape.shape.texture_id())?;
                 texture
                     .name
                     .ends_with(name)
                     .then(|| shape.shape.visual_bounding_rect())
             })
+            .collect()
+    }
+
+    fn logo_rect(ctx: &egui::Context, output: &egui::FullOutput, name: &str) -> Rect {
+        *logo_rects(ctx, output, name)
+            .first()
             .unwrap_or_else(|| panic!("missing logo: {name}"))
     }
 
@@ -1348,29 +1381,78 @@ mod tests {
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., height));
                 home_frame_sized(&mut app, &ctx, screen.size(), vec![]);
                 let output = home_frame_sized(&mut app, &ctx, screen.size(), vec![]);
-                for label in [
-                    "Level Creator",
-                    "Examples",
-                    "Load",
-                    "Import",
-                    "Support my work",
-                ] {
+                for label in ["Examples", "Load", "Import", "Support my work"] {
                     let rect = text_rect(&output, language.translate(label));
                     assert!(screen.contains_rect(rect), "{language:?}: {label} {rect:?}");
                 }
                 let version = env!("CARGO_PKG_VERSION");
                 let version_rect = text_rect(&output, version);
                 assert!(screen.contains_rect(version_rect));
-                let title = home_text(&output, "Level Creator");
-                let number = home_text(&output, version);
-                let title_font = &title.galley.job.sections[0].format.font_id;
-                let version_font = &number.galley.job.sections[0].format.font_id;
-                assert_eq!(title_font.family, version_font.family);
-                assert!(title_font.size >= version_font.size * 0.8);
-                let title_bounds = title.visual_bounding_rect();
-                let version_bounds = number.visual_bounding_rect();
-                assert!(title_bounds.right() < version_bounds.left());
-                assert!((title_bounds.bottom() - version_bounds.bottom()).abs() < 1.);
+                let title = logo_rect(&ctx, &output, "level-creator.svg");
+                let number = home_text(&output, version).visual_bounding_rect();
+                assert!(screen.contains_rect(title));
+                assert!(title.right() < number.left());
+                assert!(number.height() < title.height() * 0.65);
+                assert!(
+                    (title.bottom() - title.height() * 14. / 120. - number.bottom()).abs() < 1.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footer_keeps_four_logos_in_order_before_the_greeting() {
+        for language in [
+            locale::Language::English,
+            locale::Language::SimplifiedChinese,
+        ] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            locale::set(&ctx, language);
+            let mut app = EditorApp::empty();
+            for size in [egui::vec2(776., 576.), egui::vec2(1440., 900.)] {
+                home_frame_sized(&mut app, &ctx, size, vec![]);
+                let output = home_frame_sized(&mut app, &ctx, size, vec![]);
+                let logo = |name: &str| logo_rect(&ctx, &output, name);
+                let products = logo_rects(&ctx, &output, "level-creator.svg");
+                assert_eq!(products.len(), 2);
+                let pair = |icon: &str, wordmark: &str| {
+                    let (icon, wordmark) = (logo(icon), logo(wordmark));
+                    assert!(icon.right() < wordmark.left());
+                    icon.union(wordmark)
+                };
+                let pixem = pair("pixem-ember.svg", "pixem-wordmark.svg");
+                let product = products[1];
+                let (deepnight, ldtk) = if MAC_APP_STORE {
+                    (
+                        text_rect(&output, "Deepnight Games"),
+                        text_rect(&output, "LDtk"),
+                    )
+                } else {
+                    (logo("home-deepnight"), pair("home-ldtk-icon", "home-logo"))
+                };
+                let greeting = text_rect(
+                    &output,
+                    language.translate("If you read this, you're awesome! Have a nice day <3"),
+                );
+                let logos = [pixem, product, deepnight, ldtk];
+                assert!(
+                    logos
+                        .windows(2)
+                        .all(|pair| pair[0].right() < pair[1].left())
+                );
+                assert!(
+                    logos
+                        .iter()
+                        .all(|rect| rect.top() > size.y * 0.88 && rect.height() <= 40.)
+                );
+                assert!(
+                    logos
+                        .iter()
+                        .all(|rect| (rect.center().y - product.center().y).abs() < 1.)
+                );
+                assert!((pixem.width() - product.width()).abs() < 1.);
+                assert!(ldtk.right() + 12. <= greeting.left());
             }
         }
     }
@@ -1450,38 +1532,11 @@ mod tests {
         let output = home_frame(&mut app, &ctx, vec![]);
         let examples = text_rect(&output, "Examples");
         let support = text_rect(&output, "Support my work");
-        let title = text_rect(&output, "Level Creator");
+        let title = logo_rect(&ctx, &output, "level-creator.svg");
         let version = env!("CARGO_PKG_VERSION");
         assert!(title.right() < text_rect(&output, version).left());
         assert!(title.bottom() < examples.top());
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
-            if text.galley.text() == "Level Creator"
-                && text.galley.job.sections[0].format.font_id.family == egui::FontFamily::Name("heading".into()))));
-        if MAC_APP_STORE {
-            assert!(text_rect(&output, "Deepnight Games").top() > 810.);
-            assert!(text_rect(&output, "LDtk").top() > 810.);
-        }
-        let logos = [
-            "pixem-ember.svg",
-            "pixem-wordmark.svg",
-            "home-deepnight",
-            "home-ldtk-icon",
-            "home-logo",
-        ]
-        .into_iter()
-        .take(if MAC_APP_STORE { 2 } else { 5 })
-        .map(|name| logo_rect(&ctx, &output, name))
-        .collect::<Vec<_>>();
-        assert!(
-            logos
-                .windows(2)
-                .all(|pair| pair[0].right() < pair[1].left())
-        );
-        assert!(
-            logos
-                .iter()
-                .all(|rect| rect.top() > 810. && rect.height() <= 40.)
-        );
+        assert!(title.width() > title.height() * 7.);
         let team = text_rect(&output, "Pixem Team");
         let discord = text_rect(&output, "Discord");
         assert!(support.bottom() < team.top() && team.bottom() < discord.top());
